@@ -1,0 +1,239 @@
+#!/usr/bin/env python3
+"""Summarize the last observed phase in a saved Dev Container launch."""
+
+import argparse
+from dataclasses import dataclass, field
+import json
+from pathlib import Path
+import re
+import sys
+from typing import Optional
+
+
+VERSION = "0.1.0"
+HOOKS = (
+    "initializeCommand", "onCreateCommand", "updateContentCommand",
+    "postCreateCommand", "postStartCommand", "postAttachCommand",
+)
+CONTAINER_ID = re.compile(r"[0-9a-fA-F]{12,64}\Z")
+ANSI = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
+LOG_TIME = re.compile(r"^\[(?:[0-9]+(?:\.[0-9]+)? ms|\d{4}-\d\d-\d\dT[^\]]+)\]\s*")
+START_STOP = re.compile(r"Stop \([0-9]+(?:\.[0-9]+)? ms\): Starting container\Z")
+HOOK_MESSAGE = re.compile(r"Running the (\w+) from .+\.\.\.\Z")
+HOOK_PROGRESS = re.compile(r"Running (\w+)\.\.\.\Z")
+EVENT_PREFIX = "Log: startEventSeen#data "
+
+
+@dataclass
+class Launch:
+    started: bool = False
+    start_events: set = field(default_factory=set)
+    hooks: set = field(default_factory=set)
+    last_hook: Optional[str] = None
+    outcome: Optional[str] = None
+    container_id: Optional[str] = None
+
+    def see_hook(self, name):
+        if name in HOOKS:
+            self.hooks.add(name)
+            self.last_hook = name
+
+
+def object_record(line):
+    if line.startswith("{"):
+        try:
+            result = json.loads(line)
+        except (ValueError, RecursionError):
+            return None
+        return result if isinstance(result, dict) else None
+    return None
+
+
+def normalize_id(value):
+    if isinstance(value, str) and CONTAINER_ID.fullmatch(value):
+        return value.lower()
+    return None
+
+
+def same_id(left, right):
+    return left.startswith(right) or right.startswith(left)
+
+
+def record_engine_event(line, launch):
+    event = object_record(line.strip())
+    if event is None or (event.get("status") or event.get("Status") or event.get("Action")) != "start":
+        return
+    actor = event.get("Actor")
+    actor_id = actor.get("ID") if isinstance(actor, dict) else None
+    container_id = normalize_id(event.get("id") or event.get("ID") or actor_id)
+    if container_id:
+        launch.start_events.add(container_id)
+
+
+def record_messages(text, launch):
+    engine_events = False
+    for line in text.splitlines():
+        message = LOG_TIME.sub("", ANSI.sub("", line).strip())
+        if message.startswith(EVENT_PREFIX):
+            engine_events = True
+            record_engine_event(message[len(EVENT_PREFIX):], launch)
+        elif engine_events and message.startswith("{"):
+            record_engine_event(message, launch)
+        else:
+            engine_events = False
+            if message == "Container started" or START_STOP.fullmatch(message):
+                launch.started = True
+            elif match := HOOK_MESSAGE.fullmatch(message):
+                launch.see_hook(match[1])
+
+
+def record_outcome(record, launch):
+    outcome = record["outcome"]
+    container_id = normalize_id(record.get("containerId"))
+    if outcome == "success" and (not container_id or not isinstance(record.get("remoteUser"), str)):
+        raise ValueError("success record is missing a Dev Container ID or remote user")
+    if outcome == "error" and not any(isinstance(record.get(key), str) for key in ("message", "description")):
+        raise ValueError("error record is missing its Dev Container outcome fields")
+    if launch.outcome is not None:
+        raise ValueError("more than one launch outcome. Supply a log from one invocation.")
+    launch.outcome = outcome
+    launch.container_id = container_id
+
+
+def scan_trace(path):
+    launch = Launch()
+    with path.open("r", encoding="utf-8-sig", errors="replace") as trace:
+        for line in trace:
+            line = line.strip()
+            record = object_record(line)
+            if record is None:
+                record_messages(line, launch)
+                continue
+
+            event_type = record.get("type")
+            message = record.get("text")
+            if event_type in ("text", "raw") and isinstance(message, str):
+                record_messages(message, launch)
+            elif event_type == "stop" and message == "Starting container":
+                launch.started = True
+            elif event_type == "progress" and record.get("status") == "running":
+                name = record.get("name")
+                if isinstance(name, str) and (match := HOOK_PROGRESS.fullmatch(name)):
+                    launch.see_hook(match[1])
+            elif event_type is None and record.get("outcome") in ("success", "error"):
+                record_outcome(record, launch)
+    return launch
+
+
+def engine_state(path, target):
+    if path is None:
+        return "unavailable", None
+    try:
+        with path.open(encoding="utf-8-sig") as source:
+            document = json.load(source)
+    except (ValueError, RecursionError) as error:
+        raise ValueError("inspect input must contain Docker or Podman inspection JSON") from error
+
+    records = [document] if isinstance(document, dict) else document
+    if not isinstance(records, list) or not records:
+        raise ValueError("inspect input must contain at least one container record")
+    matches = []
+    for record in records:
+        if not isinstance(record, dict):
+            raise ValueError("inspect input contains a non-container record")
+        container_id = normalize_id(record.get("Id") or record.get("ID") or record.get("id"))
+        state = record.get("State")
+        if not container_id or not isinstance(state, dict) or type(state.get("Running")) is not bool:
+            raise ValueError("inspect container records must include an ID and a boolean State.Running")
+        if target and same_id(container_id, target):
+            matches.append(state["Running"])
+    if target is None:
+        return "unverified", None
+    if len(matches) != 1:
+        raise ValueError("inspect input must match exactly one container with the selected ID")
+    return "matched", "running" if matches[0] else "stopped"
+
+
+def report_launch(launch, inspect_file, explicit_id, expected_hook):
+    given_id = normalize_id(explicit_id)
+    if explicit_id is not None and given_id is None:
+        raise ValueError("container ID must have 12 to 64 hexadecimal characters")
+    if given_id and launch.container_id and not same_id(given_id, launch.container_id):
+        raise ValueError("container ID disagrees with the launch outcome")
+    target = max((given_id or "", launch.container_id or ""), key=len) or None
+    match, running_state = engine_state(inspect_file, target)
+    observed_start = launch.started or bool(target and any(same_id(target, item) for item in launch.start_events))
+
+    if launch.outcome == "success":
+        status = "ready"
+    elif launch.outcome == "error":
+        status = "failed"
+    elif launch.last_hook:
+        status = "lifecycle_started"
+    elif observed_start:
+        status = "container_started"
+    else:
+        status = "unknown"
+
+    return {
+        "schema_version": 1,
+        "status": status,
+        "last_hook": launch.last_hook,
+        "container_start_observed": observed_start,
+        "container_match": match,
+        "engine_state": running_state,
+        "expected_hook": expected_hook,
+        "expected_hook_observed": expected_hook in launch.hooks if expected_hook else None,
+    }
+
+
+def print_report(report):
+    descriptions = {
+        "ready": "The Dev Container CLI reported startup success.",
+        "failed": "The Dev Container CLI reported a startup error.",
+        "lifecycle_started": "A lifecycle hook started. No final outcome was observed.",
+        "container_started": "A container start was observed. No lifecycle start or final outcome was observed.",
+        "unknown": "The capture contains no supported startup markers or final outcome.",
+    }
+    print(descriptions[report["status"]])
+    if report["last_hook"]:
+        print("Last observed hook: " + report["last_hook"])
+    if report["engine_state"]:
+        print("Engine state at inspection: " + report["engine_state"])
+    elif report["container_match"] == "unverified":
+        print("Inspect snapshot has no corroborating container ID.")
+    if report["expected_hook"]:
+        observed = "seen" if report["expected_hook_observed"] else "unobserved"
+        print(f"Expected hook {report['expected_hook']}: {observed}")
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("trace", type=Path, help="text or NDJSON from one devcontainer up invocation")
+    parser.add_argument("--inspect", type=Path, help="saved docker or podman inspect output")
+    parser.add_argument("--container-id", help="known target container ID or unambiguous prefix")
+    parser.add_argument("--expect-hook", choices=HOOKS, help="require an observed start marker for this hook")
+    parser.add_argument("--json", action="store_true", help="write structured diagnostic output")
+    parser.add_argument("--version", action="version", version=f"devcontainer-startup-trace {VERSION}")
+    args = parser.parse_args(argv)
+
+    try:
+        report = report_launch(scan_trace(args.trace), args.inspect, args.container_id, args.expect_hook)
+    except OSError:
+        print("devcontainer-startup-trace: could not read the trace or inspect input", file=sys.stderr)
+        return 2
+    except ValueError as error:
+        print(f"devcontainer-startup-trace: {error}", file=sys.stderr)
+        return 2
+
+    if args.json:
+        print(json.dumps(report, indent=2))
+    else:
+        print_report(report)
+    if report["status"] == "unknown":
+        return 2
+    return int(report["status"] != "ready" or report["expected_hook_observed"] is False)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

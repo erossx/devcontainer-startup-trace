@@ -1,0 +1,57 @@
+devcontainer-startup-trace 사용 안내
+
+사용 상황
+
+devcontainer up 또는 VS Code Dev Containers 시작 화면이 멈췄을 때 저장한 로그를 분석합니다. 컨테이너 시작, 마지막으로 관찰된 초기화 명령, CLI의 최종 결과를 정리합니다. Docker 또는 Podman inspect 파일을 추가하면 ID를 확인한 뒤 저장 당시의 엔진 상태를 함께 표시합니다.
+
+실행 준비
+
+Python 3.9 이상이 필요합니다. GitHub 릴리스에서 devcontainer-startup-trace와 SHA256SUMS를 같은 임시 폴더에 내려받습니다.
+https://github.com/erossx/devcontainer-startup-trace/releases
+
+macOS에서는 shasum -a 256 -c SHA256SUMS를, Linux에서는 sha256sum -c SHA256SUMS를 실행합니다. 확인이 끝나면 아래 명령을 실행합니다.
+
+chmod +x ./devcontainer-startup-trace
+./devcontainer-startup-trace --version
+
+새 버전을 쓸 때도 공식 릴리스에서 두 파일을 다시 받고 체크섬을 확인합니다. 일회성 작업을 마친 뒤 임시 폴더를 정리할 수 있습니다.
+
+로그 분석
+
+./devcontainer-startup-trace /경로/trace.log
+./devcontainer-startup-trace /경로/trace.log --inspect /경로/inspect.json --container-id 전체ID --json
+
+한 파일에 한 번의 실행 기록을 넣습니다. 텍스트와 Dev Containers CLI의 JSON 로그를 읽습니다. CLI 최종 결과에 컨테이너 ID가 있으면 이를 사용합니다. 결과가 없는 로그에는 --container-id로 해당 컨테이너의 ID를 지정할 수 있습니다. --expect-hook postCreateCommand를 추가하면 지정한 초기화 명령의 시작 표시가 관찰됐는지 확인합니다.
+
+종료 코드
+
+0은 CLI가 성공을 보고했고 요청한 훅의 시작 표시도 관찰됐다는 뜻입니다.
+1은 시작 미완료, CLI 실패 또는 요청한 훅의 시작 표시 누락을 뜻합니다.
+2는 입력 오류 또는 판정 불가입니다.
+
+상태 ready는 CLI가 성공을 보고했다는 뜻입니다. 훅 시작 표시 여부와 inspect에 기록된 엔진 상태는 별도 항목으로 표시됩니다. 마지막으로 관찰된 단계는 멈춘 지점을 좁히는 단서로 사용합니다.
+
+새 로그를 저장하는 예시
+
+devcontainer up --workspace-folder . --log-level trace --log-format json > trace.log 2>&1
+
+위 명령은 실제로 시작하려는 작업 공간에서 실행합니다. Docker 또는 Podman에서 대상 컨테이너 ID를 확인한 뒤 해당 명령으로 상태를 별도 파일에 저장합니다.
+
+docker inspect 전체ID > inspect.json
+podman inspect 전체ID > inspect.json
+
+분석기는 저장된 파일을 읽고 단계와 상태를 출력합니다. 원본 자료에 환경 변수나 비공개 경로가 들어 있으면 보고서만 공유할 수 있습니다.
+
+개발 검증
+
+python3 -m unittest discover -s tests -v
+
+Linux CI는 공식 CLI로 임시 Docker 컨테이너를 시작하고 실제 로그와 inspect로 검증합니다. Podman과 중단된 단계의 입력은 테스트 자료로 재현합니다.
+
+관련 사례
+
+Docker Compose 초기 실행 후 초기화 대기
+https://github.com/devcontainers/cli/issues/1354
+
+Windows Podman에서 컨테이너는 실행되지만 VS Code 시작 대기
+https://github.com/devcontainers/cli/issues/1355
