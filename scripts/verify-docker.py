@@ -47,8 +47,14 @@ def find_hook_start(trace):
             entry = json.loads(line)
         except ValueError:
             continue
-        if isinstance(entry, dict) and entry.get("type") == "progress" \
-                and entry.get("name") == "Running postCreateCommand..." and entry.get("status") == "running":
+        if not isinstance(entry, dict):
+            continue
+        progress_start = (entry.get("type") == "progress" and
+                          entry.get("name") == "Running postCreateCommand..." and
+                          entry.get("status") == "running")
+        raw_start = (entry.get("type") in ("text", "raw") and
+                     "Running the postCreateCommand from " in entry.get("text", ""))
+        if progress_start or raw_start:
             return index
     raise AssertionError("official CLI did not record a postCreateCommand start")
 
@@ -72,7 +78,7 @@ def check_report(workspace, outcome, logs):
                      "--container-id", container_id, "--expect-hook", "postCreateCommand", "--json")
         assert result.returncode == code, (name, result.stdout, result.stderr)
         report = json.loads(result.stdout)
-        assert report["status"] == status and report["expected_hook_observed"] is hook_seen, report
+        assert report["status"] == status and report["expected_hook_observed"] is hook_seen, (name, report)
         assert report["container_match"] == "matched" and report["engine_state"] == "running", report
         print(f"{name}: {status}; Docker snapshot matched")
 
